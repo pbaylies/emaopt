@@ -164,6 +164,24 @@ def _normalize_rows(t, torch):
     return t / torch.linalg.norm(t, dim=1, keepdim=True).clamp(min=_FLOOR)
 
 
+def _sqdist_to_centroid(x_t, centroid_row, torch):
+    """Squared distances from every row of ``x_t`` to one centroid row.
+
+    Uses the fused kernel (``emaopt.kernels.sqdist``) when it is built and
+    the inputs are float32 CUDA tensors; any failure or unsuitable input
+    falls back to the torch broadcast, so a fit never fails because of the
+    kernel.
+    """
+    try:
+        from .kernels import sqdist
+        out = sqdist.sqdist_rows(x_t, centroid_row)
+        if out is not None:
+            return out
+    except Exception:
+        pass
+    return torch.sum((x_t - centroid_row) ** 2, dim=1).to(torch.float32)
+
+
 def _kmeans_pp_device(x_t, k: int, rng, torch, chunk_rows: int = 8192,
                       max_centroids: int = 25_000, *, spherical: bool = False):
     """Greedy k-means++ on a device subsample."""
@@ -175,7 +193,7 @@ def _kmeans_pp_device(x_t, k: int, rng, torch, chunk_rows: int = 8192,
     if spherical:
         closest = torch.clamp(2.0 - 2.0 * (x_t @ centroids[0]), min=0.0).to(torch.float32)
     else:
-        closest = torch.sum((x_t - centroids[0:1]) ** 2, dim=1).to(torch.float32)
+        closest = _sqdist_to_centroid(x_t, centroids[0], torch)
     for j in range(1, k):
         total = closest.sum()
         if not torch.isfinite(total) or total <= 0.0:
@@ -190,7 +208,7 @@ def _kmeans_pp_device(x_t, k: int, rng, torch, chunk_rows: int = 8192,
         if spherical:
             d2 = torch.clamp(2.0 - 2.0 * (x_t @ centroids[j]), min=0.0).to(torch.float32)
         else:
-            d2 = torch.sum((x_t - centroids[j:j + 1]) ** 2, dim=1).to(torch.float32)
+            d2 = _sqdist_to_centroid(x_t, centroids[j], torch)
         closest = torch.minimum(closest, d2)
     return centroids
 

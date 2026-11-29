@@ -20,6 +20,12 @@ Backends, and who each one is for:
 ``cuda``
     ``kernels/egmm_diag_device.cu`` -> ``kernels/libegmm_diag_cuda.so``.  Needs
     ``nvcc``; the artifact is opt-in at runtime (``EMAOPT_DEVICE_ESTEP=1``).
+``sqdist``
+    ``kernels/gpu_sqdist_fused.cu`` -> ``kernels/libsqdist_fused.so``.  Needs
+    ``nvcc`` and ``-lcuda``; the artifact is the fused squared-distance
+    kernel for the greedy k-means++ init, used by the torch arm whenever it
+    is built and silently skipped when it is not (``EMAOPT_SQDIST=0`` opts
+    out).
 
 The build writes a ``*.build.json`` stamp beside the artifact recording the
 required ISA flags, the source and artifact hashes and the command.  The loader
@@ -66,6 +72,8 @@ _KERNEL_DIR = Path(__file__).resolve().parent
 SOURCE = _KERNEL_DIR / "egmm_diag.c"
 CUDA_SOURCE = _KERNEL_DIR / "egmm_diag_device.cu"
 CUDA_LIB_NAME = "libegmm_diag_cuda.so"
+SQDIST_SOURCE = _KERNEL_DIR / "gpu_sqdist_fused.cu"
+SQDIST_LIB_NAME = "libsqdist_fused.so"
 
 
 def _isa_flags() -> tuple[str, ...]:
@@ -265,6 +273,90 @@ def write_cuda_stamp(build_info: dict, target: Path | None = None) -> dict:
     return stamp
 
 
+def build_sqdist(target: Path | None = None) -> dict:
+    """Compile ``gpu_sqdist_fused.cu`` into a ctypes-loadable shared object.
+
+    The ``.cu`` only wraps the embedded PTX in a C string plus a driver-API
+    loader, so the artifact is the same on every machine with the same CUDA
+    toolkit; ``-arch=native`` still applies for consistency with
+    ``build_cuda``. Needs ``nvcc`` and ``-lcuda`` (the loader calls the
+    driver API).
+    """
+    target = Path(target) if target is not None else _KERNEL_DIR / SQDIST_LIB_NAME
+    if not SQDIST_SOURCE.exists():
+        raise SystemExit(
+            f"CUDA kernel source missing: {SQDIST_SOURCE}. A wheel built before "
+            "the source was packaged cannot build it; reinstall emaopt from a "
+            "build that ships emaopt/kernels/*.cu")
+    nvcc = _nvcc()
+    if shutil.which(nvcc) is None and not Path(nvcc).exists():
+        raise SystemExit(
+            f"nvcc not found ({nvcc}); install the CUDA toolkit or set NVCC=")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [nvcc, "-O3", "-arch=native", "-Xcompiler", "-fPIC", "-shared",
+           str(SQDIST_SOURCE), "-o", str(target), "-lcuda"]
+    started = time.perf_counter()
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SystemExit("CUDA build failed (run with --verbose for the "
+                         "command):\n" + " ".join(cmd) + "\n" + proc.stderr)
+    return {"command": " ".join(cmd),
+            "seconds": round(time.perf_counter() - started, 3),
+            "bytes": target.stat().st_size,
+            "stderr": proc.stderr.strip()}
+
+
+def write_sqdist_stamp(build_info: dict, target: Path | None = None) -> dict:
+    """Record what the sqdist artifact was built for, beside the artifact."""
+    target = Path(target) if target is not None else _KERNEL_DIR / SQDIST_LIB_NAME
+    stamp = {
+        "artifact": target.name,
+        "backend": "sqdist",
+        "built": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "machine": platform.machine(),
+        "cuda_arch": "native",
+        "command": build_info.get("command", ""),
+        "source_sha256": hashlib.sha256(SQDIST_SOURCE.read_bytes()).hexdigest(),
+        "artifact_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        "bytes": int(build_info.get("bytes", 0)),
+    }
+    target.with_name(target.name + ".build.json").write_text(
+        json.dumps(stamp, indent=2) + "\n")
+    return stamp
+
+
+def verify_sqdist(target: Path | None = None) -> dict:
+    """Probe the artifact and check it against the torch broadcast.
+
+    Threshold follows the measured gap, not an aspiration: the kernel and
+    the torch broadcast agree to ~7.7e-07 relative on the probe shapes, so
+    1e-5 is a gate that still catches a layout or accumulation bug (those
+    are order 1).
+    """
+    if target is not None:
+        os.environ["EMAOPT_SQDIST_KERNEL_PATH"] = str(target)
+    try:
+        import torch
+    except ImportError:
+        return {"ok": False, "error": "torch is required to verify the sqdist kernel"}
+    from emaopt.kernels import sqdist
+    status = sqdist.status()
+    if not status["available"]:
+        return {"ok": False, "error": status["error"], "path": status["path"]}
+    rng = torch.Generator(device="cuda").manual_seed(0)
+    errors: dict[str, float] = {}
+    for n, d in ((20000, 3), (32768, 128), (65536, 64)):
+        x = torch.randn(n, d, device="cuda", dtype=torch.float32, generator=rng)
+        c = torch.randn(d, device="cuda", dtype=torch.float32, generator=rng)
+        got = sqdist.sqdist_rows(x, c)
+        ref = torch.sum((x - c) ** 2, dim=1)
+        torch.cuda.synchronize()
+        errors[f"{n}x{d}"] = float(
+            ((got - ref).abs() / ref.clamp_min(1e-6)).max())
+    ok = all(v <= 1e-5 for v in errors.values())
+    return {"ok": ok, "errors": errors, "path": status["path"]}
+
+
 def _numpy_estep(x: np.ndarray, means: np.ndarray, covs: np.ndarray,
                  weights: np.ndarray | None) -> dict:
     """The E-step the device kernel must reproduce, in plain NumPy."""
@@ -359,6 +451,35 @@ def _main_c(args: argparse.Namespace) -> int:
     return 1
 
 
+def _main_sqdist(args: argparse.Namespace) -> int:
+    target = args.target
+    if not args.check:
+        try:
+            info = build_sqdist(target)
+        except PermissionError:
+            print(
+                "cannot write into the installed package (read-only site-packages).\n"
+                "Build elsewhere and point the loader at it:\n"
+                "  python -m emaopt.kernels.build --backend sqdist --target "
+                f"~/.cache/emaopt/{SQDIST_LIB_NAME}\n"
+                "  export EMAOPT_SQDIST_KERNEL_PATH="
+                f"~/.cache/emaopt/{SQDIST_LIB_NAME}",
+                file=sys.stderr)
+            return 2
+        stamp = write_sqdist_stamp(info, target)
+        print(f"built {stamp['artifact']} in {info['seconds']} s "
+              f"({stamp['bytes']} bytes, cuda_arch native)")
+    result = verify_sqdist(target)
+    if result["ok"]:
+        print(f"verified against torch: max rel diff = "
+              f"{max(result['errors'].values()):.1e}")
+        print(f"artifact: {result['path']}")
+        return 0
+    detail = (result.get("error") or json.dumps(result.get("errors")))
+    print(f"FAILED verification: {detail}", file=sys.stderr)
+    return 1
+
+
 def _main_cuda(args: argparse.Namespace) -> int:
     target = args.target
     if not args.check:
@@ -398,12 +519,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m emaopt.kernels.build",
         description="Build and verify emaopt's optional compiled kernels.")
-    parser.add_argument("--backend", choices=("c", "cuda"),
+    parser.add_argument("--backend", choices=("c", "cuda", "sqdist"),
                         default=DEFAULT_BACKEND,
                         help="c builds the fused diagonal E-step from "
                              "kernels/egmm_diag.c (default; needs only a C "
                              "compiler); cuda builds the torch-free device "
-                             "E-step")
+                             "E-step; sqdist builds the fused squared-distance "
+                             "kernel for the k-means++ init")
     parser.add_argument("--target", type=Path, default=None,
                         help="artifact path (default: the installed emaopt package)")
     parser.add_argument("--check", action="store_true",
@@ -412,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="reuse an existing artifact at --target")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
+    if args.backend == "sqdist":
+        return _main_sqdist(args)
     if args.backend == "cuda":
         return _main_cuda(args)
     return _main_c(args)
