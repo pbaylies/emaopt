@@ -1,0 +1,92 @@
+.version 8.5
+.target sm_70
+.address_size 64
+
+.visible .entry _rowwise_sq_dist_kernel(
+	.param .u64 .ptr .global .align 1 A_ptr,
+	.param .u64 .ptr .global .align 1 B_ptr,
+	.param .u64 .ptr .global .align 1 O_ptr,
+	.param .u64 rows,
+	.param .u64 _extra1,
+	.param .u64 _extra2,
+	.param .u64 cols
+)
+.reqntid 256, 1, 1
+{
+	.reg .u64 %rd0;
+	.reg .u64 %rd1;
+	.reg .u64 %rd2;
+	.reg .u64 %rd3;
+	.reg .u64 %rd4;
+	.reg .u64 %rd5;
+	.reg .u64 %rd6;
+	.reg .u32 %r0;
+	.reg .u32 %r1;
+	.reg .u32 %r2;
+	.reg .u64 %rd7;
+	.reg .u64 %rd8;
+	.reg .u64 %rd9;
+	.reg .u64 %rd10;
+	.reg .u64 %rd11;
+	.reg .u64 %rd12;
+	.reg .u64 %rd13;
+	.reg .u64 %rd14;
+	.reg .f32 %f0;
+	.reg .u64 %rd15;
+	.reg .u64 %rd16;
+	.reg .f32 %f1;
+	.reg .u64 %rd17;
+	.reg .f32 %f2;
+	.reg .f32 %f3;
+	.reg .pred %p<3>;
+	.reg .u64 %rd18;
+	ld.param.u64 %rd0, [A_ptr];
+	ld.param.u64 %rd1, [B_ptr];
+	ld.param.u64 %rd2, [O_ptr];
+	ld.param.u64 %rd3, [rows];
+	ld.param.u64 %rd4, [_extra1];
+	ld.param.u64 %rd5, [_extra2];
+	ld.param.u64 %rd6, [cols];
+	mov.u32 %r0, %tid.x;
+	mov.u32 %r1, %ctaid.x;
+	mov.u32 %r2, %ntid.x;
+	cvt.u64.u32 %rd7, %r0;
+	cvt.u64.u32 %rd8, %r1;
+	cvt.u64.u32 %rd9, %r2;
+	mul.lo.s64 %rd10, %rd8, %rd9;
+	add.s64 %rd10, %rd10, %rd7;
+	setp.ge.u64 %p0, %rd10, %rd3;
+	@!%p0 bra $_else_0;
+	ret;
+	bra $_endif_1;
+$_else_0:
+$_endif_1:
+	mov.u64 %rd11, 0;
+	mul.lo.s64 %rd12, %rd10, %rd6;
+	mul.lo.s64 %rd13, %rd12, 4;
+	add.u64 %rd14, %rd0, %rd13;
+	mov.f32 %f0, 0.0;
+sqdist_loop:
+	setp.lt.u64 %p1, %rd11, %rd6;
+	@!%p1 bra $_else_2;
+	shl.b64 %rd15, %rd11, 2;
+	add.u64 %rd16, %rd14, %rd15;
+	ld.global.f32 %f1, [%rd16];
+	add.u64 %rd17, %rd1, %rd15;
+	ld.global.f32 %f2, [%rd17];
+	sub.f32 %f3, %f1, %f2;
+	fma.rn.f32 %f0, %f3, %f3, %f0;
+	add.s64 %rd11, %rd11, 1;
+	setp.lt.u64 %p2, %rd11, %rd6;
+	@!%p2 bra $_else_4;
+	bra sqdist_loop;
+	bra $_endif_5;
+$_else_4:
+$_endif_5:
+	bra $_endif_3;
+$_else_2:
+$_endif_3:
+	mul.lo.s64 %rd18, %rd10, 4;
+	add.s64 %rd18, %rd18, %rd2;
+	st.global.f32 [%rd18], %f0;
+}

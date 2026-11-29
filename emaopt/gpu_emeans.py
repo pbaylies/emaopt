@@ -362,6 +362,14 @@ def emeans_gpu_fit(
     ``revival=True`` enables on-device Gumbel-top-k donor-split revival.
     ``spherical=True`` runs spherical (cosine) e-means with unit-norm centroids.
     ``finalize=True`` closes with exact final-epoch cluster means.
+
+    ``revival_epsilon`` is the split magnitude for revived centroids
+    (1e-4 by default). It is a tuning tradeoff, not a scale to match the
+    host step: on natural data 1e-4 through 1e-1 all give the same objective
+    while a host-scale step (1.0) is ~4% worse, but on degenerate dead-heavy
+    inits the host-scale step separates much better (measured 2026-11-30,
+    RTX 4090, 100k x 128 k=5000). Leave the default unless revival is
+    failing to separate dead clusters.
     """
     t0 = time.perf_counter()
     torch = _torch()
