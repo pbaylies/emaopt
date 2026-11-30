@@ -89,13 +89,15 @@ def test_work_gate_falls_back_below_floor(_fresh_loader, monkeypatch):
 def test_wrong_dtype_or_device_falls_back():
     _needs_kernel()
     rng = torch.Generator(device="cuda").manual_seed(0)
-    x64 = torch.randn(100, 8, device="cuda", dtype=torch.float64, generator=rng)
+    # Above the work gate, so only the dtype/device checks can return None.
+    n = 20000
+    x64 = torch.randn(n, 8, device="cuda", dtype=torch.float64, generator=rng)
     c64 = torch.randn(8, device="cuda", dtype=torch.float64, generator=rng)
     assert sqdist.sqdist_rows(x64, c64) is None
-    x16 = torch.randn(100, 8, device="cuda", dtype=torch.float16, generator=rng)
+    x16 = torch.randn(n, 8, device="cuda", dtype=torch.float16, generator=rng)
     c16 = torch.randn(8, device="cuda", dtype=torch.float16, generator=rng)
     assert sqdist.sqdist_rows(x16, c16) is None
-    xcpu = torch.randn(100, 8, dtype=torch.float32)
+    xcpu = torch.randn(n, 8, dtype=torch.float32)
     ccpu = torch.randn(8, dtype=torch.float32)
     assert sqdist.sqdist_rows(xcpu, ccpu) is None
 
@@ -120,7 +122,23 @@ def test_fit_matches_torch_path():
     # 21,000 rows: above the work gate, so the "on" run really uses the kernel.
     x = np.vstack([rng.normal(loc=c, scale=0.4, size=(3500, d))
                    for c in centers]).astype(np.float32)
-    on = emeans_gpu_fit(x, k, nepochs=3, device="cuda", seed=0)
+    # Pin that the "on" run really takes the kernel path: a silent fallback
+    # would still agree with the torch path and pass the assertions below.
+    calls: list[bool] = []
+    orig = sqdist.sqdist_rows
+
+    def counting(x_t, c_t):
+        out = orig(x_t, c_t)
+        calls.append(out is not None)
+        return out
+
+    sqdist.sqdist_rows = counting
+    try:
+        on = emeans_gpu_fit(x, k, nepochs=3, device="cuda", seed=0)
+    finally:
+        sqdist.sqdist_rows = orig
+    # 1 initial closest call + (k-1) loop calls, every one on the kernel.
+    assert len(calls) == k and all(calls)
     # Same fit with the kernel disabled must agree at this small shape:
     # the init distances agree to ~1e-6 relative, so the same draws pick
     # the same centroids. (At large k the greedy init is chaotically
@@ -166,6 +184,10 @@ def test_loader_before_any_tensor():
     # Worktree root: the directory containing the emaopt/ package.
     env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(sqdist.__file__))))
+    # Do not inherit a leaked EMAOPT_SQDIST* setting from the parent process.
+    for key in ("EMAOPT_SQDIST", "EMAOPT_SQDIST_KERNEL_PATH",
+                "EMAOPT_SQDIST_WORK_GATE"):
+        env.pop(key, None)
     proc = subprocess.run(
         [sys.executable, "-c", code, env["PYTHONPATH"]],
         capture_output=True, text=True, env=env, timeout=120)

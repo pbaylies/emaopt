@@ -339,7 +339,11 @@ def verify_sqdist(target: Path | None = None) -> dict:
         import torch
     except ImportError:
         return {"ok": False, "error": "torch is required to verify the sqdist kernel"}
+    import importlib
     from emaopt.kernels import sqdist
+    # Reload so a target given here is honoured even if the loader was
+    # already probed in this process (verify_cuda does the same).
+    importlib.reload(sqdist)
     status = sqdist.status()
     if not status["available"]:
         return {"ok": False, "error": status["error"], "path": status["path"]}
@@ -349,6 +353,11 @@ def verify_sqdist(target: Path | None = None) -> dict:
         x = torch.randn(n, d, device="cuda", dtype=torch.float32, generator=rng)
         c = torch.randn(d, device="cuda", dtype=torch.float32, generator=rng)
         got = sqdist.sqdist_rows(x, c)
+        if got is None:
+            return {"ok": False,
+                    "error": "sqdist_rows returned None (work gate or "
+                             "unsuitable input)",
+                    "path": status["path"]}
         ref = torch.sum((x - c) ** 2, dim=1)
         torch.cuda.synchronize()
         errors[f"{n}x{d}"] = float(
